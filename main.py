@@ -872,7 +872,10 @@ async def background_callback(
             )
 
         finally:
-            cleanup_session(user.id)def save_pack(user_id, pack_name, pack_title, sticker_format):
+                cleanup_session(user.id)
+
+
+def save_pack(user_id, pack_name, pack_title, sticker_format):
     conn = get_db()
 
     conn.execute("""
