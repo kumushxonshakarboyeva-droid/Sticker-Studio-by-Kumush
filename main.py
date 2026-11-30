@@ -9,6 +9,8 @@ import tempfile
 import uuid
 from datetime import datetime
 from pathlib import Path
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from threading import Thread
 
 from telegram import (
     Update,
@@ -40,18 +42,13 @@ try:
 except ValueError:
     ADMIN_ID = 0
 
-DAILY_STICKER_LIMIT = int(
-    os.getenv("DAILY_STICKER_LIMIT", "5")
-)
-
+DAILY_STICKER_LIMIT = int(os.getenv("DAILY_STICKER_LIMIT", "5"))
 MAX_FILE_MB = int(os.getenv("MAX_FILE_MB", "50"))
 MAX_FILE_SIZE = MAX_FILE_MB * 1024 * 1024
 
 DB_PATH = os.getenv("DB_PATH", "bot.db")
 
-TEMP_DIR = Path(
-    os.getenv("TEMP_DIR", tempfile.gettempdir())
-)
+TEMP_DIR = Path(os.getenv("TEMP_DIR", tempfile.gettempdir()))
 TEMP_DIR.mkdir(parents=True, exist_ok=True)
 
 VIDEO_LIMIT_BYTES = 256 * 1024
@@ -71,6 +68,38 @@ logger = logging.getLogger("Vid2StickerBot")
 
 
 # ============================================================
+# RENDER HEALTH SERVER
+# ============================================================
+
+class HealthHandler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.send_header("Content-Type", "text/plain; charset=utf-8")
+        self.end_headers()
+        self.wfile.write(b"Sticker Studio bot is running")
+
+    def log_message(self, format, *args):
+        return
+
+
+def start_health_server():
+    port = int(os.environ.get("PORT", "10000"))
+
+    server = ThreadingHTTPServer(
+        ("0.0.0.0", port),
+        HealthHandler
+    )
+
+    thread = Thread(
+        target=server.serve_forever,
+        daemon=True
+    )
+    thread.start()
+
+    logger.info("Render health server listening on port %s", port)
+
+
+# ============================================================
 # USER SESSIONS
 # ============================================================
 
@@ -81,6 +110,7 @@ session_locks = {}
 def get_user_lock(user_id):
     if user_id not in session_locks:
         session_locks[user_id] = asyncio.Lock()
+
     return session_locks[user_id]
 
 
@@ -284,8 +314,10 @@ def remove_file(path):
 
     try:
         p = Path(path)
+
         if p.exists():
             p.unlink()
+
     except Exception:
         logger.exception("Cannot remove file: %s", path)
 
@@ -431,8 +463,362 @@ def get_pack(user_id, sticker_format):
     """, (user_id, sticker_format)).fetchone()
 
     conn.close()
+
     return row
 
+
+def save_pack(user_id, pack_name, pack_title, sticker_format):
+    conn = get_db()
+
+    conn.execute("""
+        INSERT OR IGNORE INTO packs (
+            user_id, pack_name, pack_title,
+            sticker_format, created_at
+        )
+        VALUES (?, ?, ?, ?, ?)
+    """, (
+        user_id,
+        pack_name,
+        pack_title,
+        sticker_format,
+        datetime.utcnow().isoformat()
+    ))
+
+    conn.commit()
+    conn.close()
+
+
+async def add_to_pack(bot, user_id, file_path, sticker_format):
+    input_sticker = InputSticker(
+        sticker=Path(file_path).read_bytes(),
+        emoji_list=["😀"],
+        format=sticker_format
+    )
+
+    pack = get_pack(user_id, sticker_format)
+
+    if pack:
+        await bot.add_sticker_to_set(
+            user_id=user_id,
+            name=pack["pack_name"],
+            sticker=input_sticker
+        )
+
+        return pack["pack_name"]
+
+    me = await bot.get_me()
+
+    pack_name = (
+        f"s{user_id}_{uuid.uuid4().hex[:6]}_by_{me.username}"
+    )
+
+    pack_title = "Sticker Studio"
+
+    await bot.create_new_sticker_set(
+        user_id=user_id,
+        name=pack_name,
+        title=pack_title,
+        stickers=[input_sticker]
+    )
+
+    save_pack(user_id, pack_name, pack_title, sticker_format)
+
+    return pack_name
+
+
+# ============================================================
+# COMMANDS
+# ============================================================
+
+START_TEXT = (
+    "Salom! 👋\n\n"
+    "Menga video, GIF yoki rasm yuboring — stikerga aylantiraman.\n\n"
+    f"Kunlik limit: {DAILY_STICKER_LIMIT} ta stiker.\n"
+    "Video uchun fon turini tanlashingiz mumkin.\n"
+    "Yashil fonni avtomatik tanlash uchun izohga «green» deb yozing."
+)
+
+
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    register_user(update.effective_user)
+    await update.message.reply_text(START_TEXT)
+
+
+async def limit_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user_id = update.effective_user.id
+
+    if is_admin(user_id):
+        await update.message.reply_text("Siz adminsiz — limit yo'q.")
+        return
+
+    used = get_today_usage(user_id)
+
+    await update.message.reply_text(
+        f"Bugun: {used}/{DAILY_STICKER_LIMIT}"
+    )
+
+
+# ============================================================
+# MEDIA DETECTION
+# ============================================================
+
+def pick_media(message):
+    if message.animation:
+        return message.animation, "video"
+
+    if message.video:
+        return message.video, "video"
+
+    if message.video_note:
+        return message.video_note, "video"
+
+    if message.photo:
+        return message.photo[-1], "photo"
+
+    doc = message.document
+
+    if doc and doc.mime_type:
+        if (
+            doc.mime_type.startswith("video/")
+            or doc.mime_type == "image/gif"
+        ):
+            return doc, "video"
+
+        if doc.mime_type.startswith("image/"):
+            return doc, "photo"
+
+    return None, None
+
+
+# ============================================================
+# BACKGROUND MENU
+# ============================================================
+
+def background_keyboard():
+    return InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton(
+                "AI orqali fonni olib tashlash",
+                callback_data="bg:ai"
+            )
+        ],
+        [
+            InlineKeyboardButton(
+                "Yashil fon",
+                callback_data="bg:green"
+            ),
+            InlineKeyboardButton(
+                "Oq fon",
+                callback_data="bg:white"
+            ),
+            InlineKeyboardButton(
+                "Qora fon",
+                callback_data="bg:black"
+            )
+        ],
+        [
+            InlineKeyboardButton(
+                "Bekor qilish",
+                callback_data="bg:cancel"
+            )
+        ]
+    ])
+
+
+# ============================================================
+# MEDIA HANDLER
+# ============================================================
+
+async def handle_media(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    message = update.message
+    user = update.effective_user
+
+    if not message or not user:
+        return
+
+    register_user(user)
+
+    media, kind = pick_media(message)
+
+    if not media:
+        await message.reply_text("Video, GIF yoki rasm yuboring.")
+        return
+
+    size = getattr(media, "file_size", 0) or 0
+
+    if size > MAX_FILE_SIZE:
+        await message.reply_text(
+            f"Fayl juda katta (maks. {MAX_FILE_MB} MB)."
+        )
+        return
+
+    if size > 20 * 1024 * 1024:
+        await message.reply_text(
+            "Telegram bot orqali 20 MB dan katta faylni "
+            "yuklab olishga ruxsat berilmaydi."
+        )
+        return
+
+    async with get_user_lock(user.id):
+        ok, remaining = consume_sticker(user.id)
+
+        if not ok:
+            await message.reply_text(
+                "Bugungi limit tugadi. Ertaga qayta urinib ko'ring."
+            )
+            return
+
+        cleanup_session(user.id)
+
+        status = await message.reply_text("⏳ Tayyorlanmoqda...")
+
+        src = TEMP_DIR / f"{uuid.uuid4().hex}_in"
+        dst = TEMP_DIR / (
+            f"{uuid.uuid4().hex}."
+            + ("webm" if kind == "video" else "webp")
+        )
+
+        keep_files = False
+
+        try:
+            tg_file = await media.get_file()
+            await tg_file.download_to_drive(custom_path=src)
+
+            if kind == "video":
+                caption = (message.caption or "").lower()
+
+                if "green" in caption or "yashil" in caption:
+                    await asyncio.to_thread(
+                        convert_to_webm,
+                        str(src),
+                        str(dst),
+                        True
+                    )
+
+                    sticker_format = "video"
+
+                else:
+                    user_sessions[user.id] = {
+                        "input": str(src),
+                        "output": str(dst),
+                        "remaining": remaining,
+                        "format": "video",
+                        "date": today()
+                    }
+
+                    keep_files = True
+
+                    await status.edit_text(
+                        "Videoning fonini qanday olib tashlaymiz?",
+                        reply_markup=background_keyboard()
+                    )
+
+                    return
+
+            else:
+                await asyncio.to_thread(
+                    convert_to_webp,
+                    str(src),
+                    str(dst)
+                )
+
+                sticker_format = "static"
+
+            with open(dst, "rb") as f:
+                await message.reply_sticker(sticker=f)
+
+            try:
+                pack_name = await add_to_pack(
+                    context.bot,
+                    user.id,
+                    str(dst),
+                    sticker_format
+                )
+
+                text = (
+                    "✅ Tayyor!\n"
+                    f"Paket: https://t.me/addstickers/{pack_name}"
+                )
+
+            except TelegramError:
+                logger.exception("Pack error")
+                text = "✅ Stiker tayyor, lekin paketga qo'shilmadi."
+
+            if remaining is not None:
+                text += f"\nQolgan limit: {remaining}"
+
+            await status.edit_text(text)
+
+        except Exception:
+            logger.exception("Convert error")
+            rollback_sticker(user.id)
+
+            await status.edit_text(
+                "❌ Xatolik yuz berdi. Limit qaytarildi, qayta urinib ko'ring."
+            )
+
+        finally:
+            if not keep_files:
+                remove_file(src)
+                remove_file(dst)
+
+
+# ============================================================
+# BACKGROUND CALLBACK
+# ============================================================
+
+async def background_callback(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE
+):
+    query = update.callback_query
+    user = update.effective_user
+
+    await query.answer()
+
+    if not user:
+        return
+
+    session = user_sessions.get(user.id)
+
+    if not session:
+        await query.edit_message_text(
+            "Sessiya tugagan. Videoni qayta yuboring."
+        )
+        return
+
+    mode = query.data.split(":", 1)[1]
+
+    if mode == "cancel":
+        async with get_user_lock(user.id):
+            cleanup_session(user.id)
+            rollback_sticker(user.id)
+
+        await query.edit_message_text(
+            "Jarayon bekor qilindi. Limit qaytarildi."
+        )
+        return
+
+    if mode not in ("ai", "green", "white", "black"):
+        await query.edit_message_text("Noto'g'ri tanlov.")
+        return
+
+    async with get_user_lock(user.id):
+        session = user_sessions.get(user.id)
+
+        if not session:
+            await query.edit_message_text(
+                "Sessiya tugagan. Videoni qayta yuboring."
+            )
+            return
+
+        try:
+            await query.edit_message_text(
+                "⏳ Fon olib tashlanmoqda. Biroz kuting..."
+            )
+
+            src = session["input"]
+     
 
 def save_pack(user_id, pack_name, pack_title, sticker_format):
     conn = get_db()
