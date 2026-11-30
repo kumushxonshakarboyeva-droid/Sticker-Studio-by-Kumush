@@ -817,10 +817,62 @@ async def background_callback(
                 "⏳ Fon olib tashlanmoqda. Biroz kuting..."
             )
 
-         src = session["input"]
-     
+            dst = session["output"]
 
-def save_pack(user_id, pack_name, pack_title, sticker_format):
+            if mode == "ai":
+                await asyncio.to_thread(
+                    remove_video_background,
+                    src,
+                    dst
+                )
+            else:
+                await asyncio.to_thread(
+                    convert_to_webm,
+                    src,
+                    dst,
+                    False,
+                    mode
+                )
+
+            if not os.path.exists(dst):
+                raise RuntimeError("Stiker fayli yaratilmadi")
+
+            if os.path.getsize(dst) > VIDEO_LIMIT_BYTES:
+                raise RuntimeError("Stiker hajmi 256 KB dan katta")
+
+            with open(dst, "rb") as f:
+                await query.message.reply_sticker(sticker=f)
+
+            try:
+                pack_name = await add_to_pack(
+                    context.bot,
+                    user.id,
+                    dst,
+                    "video"
+                )
+                text = (
+                    "✅ Stiker tayyor!\n"
+                    f"Paket: https://t.me/addstickers/{pack_name}"
+                )
+            except TelegramError:
+                logger.exception("Pack error")
+                text = "✅ Stiker tayyor, lekin paketga qo'shilmadi."
+
+            remaining = session.get("remaining")
+            if remaining is not None:
+                text += f"\nQolgan limit: {remaining}"
+
+            await query.edit_message_text(text)
+
+        except Exception:
+            logger.exception("Background removal error")
+            rollback_sticker(user.id)
+            await query.edit_message_text(
+                "❌ Xatolik yuz berdi. Limit qaytarildi. Videoni qayta yuboring."
+            )
+
+        finally:
+            cleanup_session(user.id)def save_pack(user_id, pack_name, pack_title, sticker_format):
     conn = get_db()
 
     conn.execute("""
