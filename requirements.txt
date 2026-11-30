@@ -1,1 +1,3 @@
 python-telegram-bot[webhooks]==22.5
+rembg[cpu]==2.0.67
+Pillow==11.1.0
