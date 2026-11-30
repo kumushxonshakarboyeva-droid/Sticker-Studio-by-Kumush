@@ -817,7 +817,7 @@ async def background_callback(
                 "⏳ Fon olib tashlanmoqda. Biroz kuting..."
             )
 
-            src = session["input"]
+         src = session["input"]
      
 
 def save_pack(user_id, pack_name, pack_title, sticker_format):
